@@ -2,7 +2,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 from fastapi import HTTPException
-from app import core
+from app import core, editor_read
 from app import main
 from app import schema, versions
 from app import importer
@@ -92,9 +92,102 @@ def test_editor_opening_uses_catalog_and_preserves_legacy_status(sample,monkeypa
     assert main.editor_image(rows[0]['id'])['status']['status']=='reviewed'
     assert main.editor_image_file(rows[0]['id']).path==p/'images'/'2.jpg'
 
+def test_editor_refresh_keeps_both_navigation_directions_indexed(sample,monkeypatch):
+    p,_=sample
+    ds=main.editor_overview()['datasets'][0]
+    rows=main.editor_images(ds['id'])
+    main.editor_overview()
+    monkeypatch.setattr(core,'image',lambda _:pytest.fail('unexpected full image lookup after refresh'))
+    for row in [rows[1],rows[0],rows[1]]:
+        assert main.editor_image(row['id'])['name']==row['name']
+        assert main.editor_image_file(row['id']).path==p/'images'/row['name']
+
+def test_editor_cold_lookup_indexes_neighbor_images(sample,monkeypatch):
+    p,_=sample
+    monkeypatch.setattr(editor_read,'_root',None)
+    monkeypatch.setattr(editor_read,'_datasets',{})
+    monkeypatch.setattr(editor_read,'_images',{})
+    first=p/'images'/'2.jpg';neighbor=p/'images'/'10.jpg'
+    assert main.editor_image(core.ident(first))['name']==first.name
+    monkeypatch.setattr(core,'image',lambda _:pytest.fail('unexpected repeat lookup after cold start'))
+    assert main.editor_image_file(core.ident(first)).path==first
+    assert main.editor_image(core.ident(neighbor))['name']==neighbor.name
+    assert main.editor_image_file(core.ident(neighbor)).path==neighbor
+
+def test_editor_list_without_overview_populates_image_index(sample,monkeypatch):
+    p,_=sample
+    monkeypatch.setattr(editor_read,'_root',None)
+    rows=main.editor_images(core.ident(p))
+    monkeypatch.setattr(core,'image',lambda _:pytest.fail('unexpected image lookup after list'))
+    assert main.editor_image(rows[0]['id'])['name']==rows[0]['name']
+
+def test_editor_navigation_reads_external_label_changes(sample):
+    p,_=sample
+    ds=main.editor_overview()['datasets'][0]
+    rows=main.editor_images(ds['id'])
+    first=main.editor_image(rows[0]['id'])
+    main.editor_image(rows[1]['id'])
+    (p/'labels'/'2.txt').write_text('1 .5 .5 .2 .4\n')
+    returned=main.editor_image(rows[0]['id'])
+    assert returned['annotations']['boxes'][0]['class_id']==1
+    assert returned['annotations']['version']!=first['annotations']['version']
+
+def test_editor_index_rejects_replaced_symlink(sample,tmp_path):
+    p,_=sample
+    main.editor_overview()
+    image=p/'images'/'2.jpg';image_id=core.ident(image)
+    outside=tmp_path/'outside.jpg';outside.write_bytes(image.read_bytes())
+    image.unlink();image.symlink_to(outside)
+    with pytest.raises(HTTPException) as error:main.editor_image_file(image_id)
+    assert error.value.status_code in (403,404)
+
+def test_editor_index_is_scoped_to_data_root(sample,tmp_path,monkeypatch):
+    p,_=sample
+    main.editor_overview()
+    old=p/'images'/'2.jpg';image_id=core.ident(old)
+    other=tmp_path/'other-data';new=other/old.relative_to(core.DATA)
+    new.parent.mkdir(parents=True);new.write_bytes(old.read_bytes())
+    (new.parent.parent/'labels').mkdir()
+    (new.parent.parent/'data.yaml').write_text('nc: 2\nnames: [1m, 2m]\n')
+    monkeypatch.setattr(core,'DATA',other)
+    assert main.editor_image_file(image_id).path==new
+
 def test_version_job_result_is_a_short_summary():
     result={'id':'v003','manifest':{'splits':{'train':{'image_count':2226},'val':{'image_count':270},'test':{'image_count':230}},'leaf_sources':[{'source_name':'very long manifest'}]}}
     assert main.job_result_text('version',result)=='v003 を作成しました（train 2226 / val 270 / test 230 枚）'
+
+def test_editor_writes_use_catalog_and_keep_conflict_protection(sample,monkeypatch):
+    p,editor=sample
+    ds=main.editor_overview()['datasets'][0]
+    row=main.editor_images(ds['id'])[0]
+    detail=main.editor_image(row['id'])
+    original=(p/'labels'/'2.txt').read_bytes()
+    monkeypatch.setattr(core,'datasets',lambda: pytest.fail('unexpected full catalog scan'))
+    changed=[{'class_id':1,'x':.2,'y':.3,'w':.2,'h':.4}]
+    saved=main.save_annotations(row['id'],main.SaveBody(boxes=changed,version=detail['annotations']['version']))
+    assert saved['boxes'][0]['class_id']==1
+    assert list((editor/'backups').rglob('*.bak'))[0].read_bytes()==original
+    assert main.status(row['id'],main.StatusBody(status='reviewed'))['status']=='reviewed'
+    assert core.status_for(p/'images'/'2.jpg')['status']=='reviewed'
+    before=(p/'labels'/'2.txt').read_bytes()
+    with pytest.raises(HTTPException) as error:
+        main.save_annotations(row['id'],main.SaveBody(boxes=[],version=detail['annotations']['version']))
+    assert error.value.status_code==409
+    assert (p/'labels'/'2.txt').read_bytes()==before
+
+def test_editor_cached_writes_reject_read_only_images(sample,monkeypatch):
+    p,_=sample
+    view=core.DATA/'readonly';view.mkdir()
+    Image.new('RGB',(40,30)).save(view/'view.jpg')
+    ds=next(d for d in main.editor_overview()['datasets'] if not d['editable'])
+    row=main.editor_images(ds['id'])[0]
+    monkeypatch.setattr(core,'datasets',lambda: pytest.fail('unexpected full catalog scan'))
+    for write in (
+        lambda:main.status(row['id'],main.StatusBody(status='reviewed')),
+        lambda:main.save_annotations(row['id'],main.SaveBody(boxes=[],version='readonly')),
+    ):
+        with pytest.raises(HTTPException) as error: write()
+        assert error.value.status_code==403
 
 def test_missing_label_and_status_api(sample):
     p,_=sample;ds=core.datasets()[0];rows=core.images(ds['id']);id=rows[1]['id']

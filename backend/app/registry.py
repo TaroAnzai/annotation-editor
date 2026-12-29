@@ -35,7 +35,11 @@ def connect():
     db=sqlite3.connect(path,timeout=30); db.row_factory=sqlite3.Row; db.execute('PRAGMA foreign_keys=ON')
     with _schema_lock:
         if path not in _initialized:
-            db.executescript(SCHEMA);_initialized.add(path)
+            db.executescript(SCHEMA)
+            if 'transfer_json' not in {row[1] for row in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute('ALTER TABLE jobs ADD COLUMN transfer_json TEXT')
+                db.commit()
+            _initialized.add(path)
     try: yield db; db.commit()
     except: db.rollback(); raise
     finally: db.close()

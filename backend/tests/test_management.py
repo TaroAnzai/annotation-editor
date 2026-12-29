@@ -283,7 +283,16 @@ def test_prepared_and_merged_import(root):
     preview=importer.preview(str(merged),'copy','real');item=versions.import_version(str(merged),'copy','merged','real',preview['preview_id'])
     assert item['kind']=='merged'
 
-def test_drive_upload_order_and_failure(root,monkeypatch):
+@pytest.fixture
+def mocked_transfer(monkeypatch):
+    def transfer(command,report):
+        result=export.subprocess.run(command,capture_output=True,text=True,timeout=None)
+        if result.returncode: raise ValueError(result.stderr)
+        report({'bytes':3,'speed':2,'eta':2})
+    monkeypatch.setattr(export,'transfer_zip',transfer)
+
+@pytest.mark.parametrize('remote_hash',[True,False])
+def test_drive_upload_order_and_failure(root,monkeypatch,remote_hash,mocked_transfer):
     from types import SimpleNamespace
     exports=core.DATA/'exports';exports.mkdir(parents=True)
     archive=exports/'mahjong_dataset_sample.zip';archive.write_bytes(b'archive')
@@ -304,14 +313,25 @@ def test_drive_upload_order_and_failure(root,monkeypatch):
     assert not any('latest.json' in ' '.join(c) for c in calls)
     def passed(args,**kwargs):
         calls.append(args)
-        if 'lsjson' in args:return SimpleNamespace(returncode=0,stdout=json.dumps({'Size':archive.stat().st_size,'Hashes':{'SHA-256':meta['sha256']}}),stderr='')
+        if 'lsjson' in args:
+            assert kwargs['timeout']==3600
+            return SimpleNamespace(returncode=0,stdout=json.dumps({'Size':archive.stat().st_size,'Hashes':{'SHA-256':meta['sha256']} if remote_hash else {}}),stderr='')
+        if args[1]=='copyto' and args[2].endswith('.zip'):
+            assert kwargs['timeout'] is None
+            if args[2].startswith('gdrive:'):
+                Path(args[3]).write_bytes(archive.read_bytes())
+        else:
+            assert kwargs['timeout']==3600
         return SimpleNamespace(returncode=0,stdout='',stderr='')
     calls.clear();monkeypatch.setattr(export.subprocess,'run',passed)
-    assert export.upload('v001',True)['uploaded']
+    updates=[]
+    assert export.upload('v001',True,progress=lambda n,**kw:updates.append((n,dict(kw['transfer'])) if 'transfer' in kw else (n,None)))['uploaded']
+    assert any(t and t['stage']=='upload' and t['bytes']==3 and t['speed']==2 and t['total_bytes']==7 for _,t in updates)
+    assert updates[-1][1]['stage']=='publish'
     assert 'latest.json' in calls[-1][-1]
     assert json.loads((exports/'latest.json').read_text())==meta
 
-def test_drive_upload_reuses_verified_zip_after_failure(root,monkeypatch):
+def test_drive_upload_reuses_verified_zip_after_failure(root,monkeypatch,mocked_transfer):
     from types import SimpleNamespace
     register(yolo(root,'upload_source',4),'upload_source','real')
     review('upload_source')
@@ -367,7 +387,7 @@ def test_drive_upload_reuses_verified_zip_after_failure(root,monkeypatch):
     assert len(created)==5
     assert not record.exists()
 
-def test_drive_upload_recovers_zip_without_retry_record(root,monkeypatch):
+def test_drive_upload_recovers_zip_without_retry_record(root,monkeypatch,mocked_transfer):
     from types import SimpleNamespace
     register(yolo(root,'older_upload',4),'older_upload','real')
     review('older_upload')
@@ -544,14 +564,51 @@ def test_batch_sync_keeps_review_for_serialization_rounding(root):
         label=core.DATA/'sources'/'sync_rounding'/'labels'/'0.txt'
         assert row['content_sha256']==registry.box_digest(core.parse_label(label.read_text(),37))
 
-def test_editor_save_registers_serialized_label_values(root):
+def test_editor_save_registers_serialized_label_values(root,monkeypatch):
     register(yolo(root,'precise_input',1),'precise_input','real')
     image=core.DATA/'sources'/'precise_input'/'images'/'0.png'
     label=image.parent.parent/'labels'/'0.txt'
+    dataset=main.editor_overview()['datasets'][0]
+    main.editor_images(dataset['id'])
+    monkeypatch.setattr(core,'datasets',lambda: pytest.fail('unexpected full catalog scan'))
     boxes=[{'class_id':1,'x':.12345678912345,'y':.2345678912345,'w':.12345678912345,'h':.2345678912345}]
     main.save_annotations(core.ident(image),main.SaveBody(boxes=boxes,version=core.version(label)))
-    core.set_status(image,'reviewed')
+    main.status(core.ident(image),main.StatusBody(status='reviewed'))
     with registry.connect() as db:
         stored=db.execute('SELECT content_sha256 FROM annotations').fetchone()[0]
     assert stored==registry.box_digest(core.parse_label(label.read_text(),37))
+    assert registry.get_status(image)['status']=='reviewed'
     assert len(versions.rows_from_db([1]))==1
+
+
+def test_transfer_zip_streams_stats_and_reports_errors():
+    reports=[]
+    stats={'bytes':1024,'totalBytes':4096,'speed':512,'eta':6}
+    script="import sys,json; print('startup message',file=sys.stderr); print(json.dumps({'stats':"+repr(stats)+"}),file=sys.stderr,flush=True)"
+    export.transfer_zip([sys.executable,'-c',script],reports.append)
+    assert reports==[stats]
+    script="import sys,json; print(json.dumps({'level':'error','msg':'connection lost'}),file=sys.stderr); sys.exit(1)"
+    with pytest.raises(ValueError,match='connection lost'):
+        export.transfer_zip([sys.executable,'-c',script],reports.append)
+
+
+def test_upload_progress_is_saved_and_available_via_job_api(root,monkeypatch):
+    import sqlite3
+    database=registry.db_path();database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as db:
+        db.executescript(registry.SCHEMA)
+        db.execute("INSERT INTO jobs VALUES('old','archive','complete',2,2,NULL,NULL,'old-time')")
+    monkeypatch.setattr(main.pool,'submit',lambda fn:fn())
+    transfer={'stage':'upload','file':'dataset.zip','bytes':1024,'total_bytes':4096,'speed':512,'eta':6}
+    def task(progress):
+        progress(1,transfer=transfer)
+        with registry.connect() as db:
+            key=db.execute("SELECT id FROM jobs WHERE status='running'").fetchone()[0]
+        assert main.job_status(key)['transfer']==transfer
+        raise ValueError('connection lost')
+    job=main.job('upload',task)
+    result=main.job_status(job['job_id'])
+    assert result['status']=='failed'
+    assert result['transfer']==transfer
+    assert result['error']=='connection lost'
+    assert main.job_status('old')['status']=='complete'

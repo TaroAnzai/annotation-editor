@@ -1,13 +1,31 @@
-import sqlite3, base64
+import sqlite3, base64, logging, json
+from typing import Literal
 from fastapi import FastAPI, HTTPException
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from . import core, editor_read, importer, registry, versions, export, folder_picker, vps, augmentation
 from PIL import Image
 
 app=FastAPI(title='Mahjong Annotation Editor')
+class EditorTimingBody(BaseModel):
+    action:Literal['review','next','previous']='review'
+    image_id:str=Field(max_length=64)
+    next_image_id:str=Field(max_length=64)
+    save_ms:float=Field(ge=0,allow_inf_nan=False)
+    status_ms:float=Field(ge=0,allow_inf_nan=False)
+    detail_ms:float=Field(ge=0,allow_inf_nan=False)
+    display_ms:float=Field(ge=0,allow_inf_nan=False)
+    total_ms:float=Field(ge=0,allow_inf_nan=False)
+
+@app.post('/api/editor/timing')
+def editor_timing(body:EditorTimingBody):
+    logging.getLogger('uvicorn.error').info(
+        'editor timing [%s] %s -> %s: total=%.1fms save=%.1fms status=%.1fms detail=%.1fms display=%.1fms',
+        body.action,body.image_id,body.next_image_id,body.total_ms,body.save_ms,body.status_ms,body.detail_ms,body.display_ms)
+    return {'ok':True}
+
 class SaveBody(BaseModel):
     boxes:list[dict]
     version:str
@@ -69,10 +87,12 @@ def job(kind,fn,*args,**kwargs):
     total={'import':3,'import_version':3,'version':6,'reference':6,'unpartitioned':3,'confirm_batch':2,'sync_batch':2,'archive':2,'upload':3,'vps_import':5}.get(kind,1)
     with registry.connect() as db: db.execute('INSERT INTO jobs(id,kind,status,progress,total,updated_at) VALUES(?,?,?,?,?,?)',(key,kind,'queued',0,total,registry.now()))
     def run():
-        def progress(n,new_total=None):
+        def progress(n,new_total=None,transfer=None):
             with registry.connect() as db:
                 if new_total is None: db.execute('UPDATE jobs SET progress=?,updated_at=? WHERE id=?',(n,registry.now(),key))
                 else: db.execute('UPDATE jobs SET progress=?,total=?,updated_at=? WHERE id=?',(n,new_total,registry.now(),key))
+                if transfer is not None:
+                    db.execute('UPDATE jobs SET transfer_json=? WHERE id=?',(json.dumps(transfer),key))
         with registry.connect() as db: db.execute("UPDATE jobs SET status='running',updated_at=? WHERE id=?",(registry.now(),key))
         try:
             result=fn(*args,**kwargs,progress=progress)
@@ -124,10 +144,10 @@ def annotations(image_id:str):
     d,p,f=core.image(image_id);return core.label_info(d,p,f)
 @app.put('/api/images/{image_id}/annotations')
 def save_annotations(image_id:str,body:SaveBody):
-    d,p,f=core.image(image_id);result=core.save(d,p,f,body.boxes,body.version);registry.annotation_saved(f,result['boxes']);return result
+    d,p,f=editor_read.get_image(image_id);result=core.save(d,p,f,body.boxes,body.version);registry.annotation_saved(f,result['boxes']);return result
 @app.put('/api/images/{image_id}/status')
 def status(image_id:str,body:StatusBody):
-    d,_,f=core.image(image_id)
+    d,_,f=editor_read.get_image(image_id)
     if not d['editable']: raise HTTPException(403,'閲覧専用です')
     return core.set_status(f,body.status)
 
@@ -219,4 +239,6 @@ def version_upload(version_id:str,execute:bool=False): return job('upload',expor
 def job_status(job_id:str):
     with registry.connect() as db: row=db.execute('SELECT * FROM jobs WHERE id=?',(job_id,)).fetchone()
     if not row:raise HTTPException(404,'処理がありません')
-    return dict(row)
+    result=dict(row)
+    result['transfer']=json.loads(result.pop('transfer_json') or 'null')
+    return result

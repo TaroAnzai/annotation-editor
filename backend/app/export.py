@@ -2,9 +2,35 @@
 from __future__ import annotations
 import json, os, shutil, subprocess, tempfile, zipfile, hashlib, re
 from pathlib import Path
+from collections import deque
 from . import core, registry as reg, versions
 
 REMOTE='gdrive:MahjongTileAI/dataset'
+
+def transfer_zip(command,report):
+    """Drain rclone logs continuously, keeping only bounded error output."""
+    command=[*command,'--use-json-log','--stats','1s','--stats-log-level','NOTICE']
+    errors=deque(maxlen=20)
+    with subprocess.Popen(command,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True) as process:
+        try:
+            for line in process.stderr:
+                try:
+                    entry=json.loads(line)
+                except ValueError:
+                    errors.append(line[-500:]);continue
+                stats=entry.get('stats')
+                if isinstance(stats,dict):
+                    report(stats)
+                elif entry.get('level') in ('error','fatal','warning'):
+                    errors.append(str(entry.get('msg',''))[-500:])
+            if process.wait():
+                raise ValueError('Google Drive転送に失敗しました: '+(' '.join(errors)[-1500:] or 'rcloneが異常終了しました'))
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            raise
+
 def retry_record(version_id):
     key=hashlib.sha256(version_id.encode()).hexdigest()
     return core.DATA/'exports'/'upload-retry'/f'{key}.json'
@@ -109,12 +135,20 @@ def upload(version_id,execute=False,progress=None):
     if not row or row['kind']!='completed': raise ValueError('完成バージョンだけをアップロードできます')
     current=upload_archive(version_id,reg.path(row['path']),row['created_at']);p=core.DATA/'exports'/current['file'];binary=shutil.which('rclone')
     if progress: progress(1)
-    def run(args):
-        result=subprocess.run([binary,*args],capture_output=True,text=True,timeout=3600)
+    def run(args,timeout=3600):
+        result=subprocess.run([binary,*args],capture_output=True,text=True,timeout=timeout)
         if result.returncode: raise ValueError(result.stderr[-1500:])
         return result.stdout
-    run(['copyto',str(p),f"{REMOTE}/{p.name}",'--immutable'])
-    if progress: progress(2)
+    transfer={'stage':'upload','file':p.name,'bytes':0,'total_bytes':p.stat().st_size,'speed':0,'eta':None}
+    def report(stats):
+        transfer.update(bytes=min(transfer['total_bytes'],max(0,stats.get('bytes') or 0)),
+                        speed=max(0,stats.get('speed') or 0),eta=stats.get('eta'))
+        if progress: progress(1,transfer=transfer)
+    if progress: progress(1,transfer=transfer)
+    # Large ZIPs can take hours; let rclone manage connection timeouts/retries.
+    transfer_zip([binary,'copyto',str(p),f"{REMOTE}/{p.name}",'--immutable'],report)
+    transfer.update(stage='verify',bytes=transfer['total_bytes'],speed=0,eta=None)
+    if progress: progress(2,transfer=transfer)
     stat=json.loads(run(['lsjson',f"{REMOTE}/{p.name}",'--stat','--hash']))
     if int(stat.get('Size',-1))!=p.stat().st_size: raise ValueError('アップロード済みZIPのサイズが異なります')
     hashes=stat.get('Hashes',{})
@@ -128,11 +162,13 @@ def upload(version_id,execute=False,progress=None):
     else:
         fd,check=tempfile.mkstemp(prefix='.remote-check-',dir=core.DATA/'exports');os.close(fd)
         try:
-            run(['copyto',f'{REMOTE}/{p.name}',check])
+            run(['copyto',f'{REMOTE}/{p.name}',check],timeout=None)
             if reg.sha(Path(check))!=current['sha256']: raise ValueError('アップロード済みZIPのSHA-256が異なります')
         finally: os.unlink(check)
     fd,temp=tempfile.mkstemp(prefix='.latest-',suffix='.json',dir=core.DATA/'exports');os.close(fd)
     try:
+        transfer.update(stage='publish')
+        if progress: progress(2,transfer=transfer)
         versions.write_json(Path(temp),current)
         run(['copyto',temp,f'{REMOTE}/latest.json'])
         os.replace(temp,core.DATA/'exports'/'latest.json')

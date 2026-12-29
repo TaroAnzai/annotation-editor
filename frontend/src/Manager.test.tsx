@@ -415,3 +415,23 @@ it('releases the modal and shows the backend error when version creation fails',
  expect(view.container.querySelector('.manager-content')?.hasAttribute('inert')).toBe(false)
  expect(sessionStorage.getItem('mahjong-annotation-editor-blocking-job')).toBeNull()
 })
+
+it('shows live upload sizes, speed, ETA and verification after restoring a job',async()=>{
+ sessionStorage.setItem('mahjong-annotation-editor-active-job','uploading')
+ let stage='upload'
+ const transfer={file:'dataset.zip',bytes:1024**3,total_bytes:4*1024**3,speed:2*1024**2,eta:90}
+ vi.stubGlobal('fetch',vi.fn(async(input:string)=>{
+  const url=String(input)
+  return {ok:true,json:async()=>url==='/api/manage/jobs/uploading'?{kind:'upload',status:stage==='complete'?'complete':'running',progress:1,total:3,transfer:{...transfer,stage}}:url==='/api/manage/batches'||url==='/api/manage/versions'?[]:{}}
+ }))
+ const view=render(<Manager onEditor={()=>{}}/>)
+ await waitFor(()=>expect(view.getByText('転送済み 1.0 GiB / 全体 4.0 GiB（25.0%）')).toBeTruthy())
+ expect(view.getByText('転送速度 2.0 MiB/秒')).toBeTruthy()
+ expect(view.getByText('残り時間 約2分')).toBeTruthy()
+ expect((view.getByRole('progressbar',{name:'ZIP転送率'}) as HTMLProgressElement).value).toBe(1024**3)
+ stage='verify'
+ await waitFor(()=>expect(view.getByText('アップロード済みZIPを検証中')).toBeTruthy(),{timeout:2000})
+ expect(view.queryByText(/転送速度/)).toBeNull()
+ stage='complete'
+ await waitFor(()=>expect(view.queryByRole('status',{name:'アップロードの進捗'})).toBeNull(),{timeout:2000})
+})
